@@ -23,7 +23,10 @@ This proposal adds an opt-in example for teams that already use OpenShell.
 A trusted publisher checks the task policy before allocation. OpenKruise
 Agents (OKA) delivers a sandbox whose network proxy mounts the checked
 files. The operator can then compare the proxy's decisions with the
-reports service's access log. Existing installations need no changes.
+reports service's access log. The example also verifies the reporter's
+Linux process restrictions before sending any task requests. Existing
+installations need no changes. A second phase describes what it would
+take to launch the agent under the full OpenShell runtime.
 
 ## Motivation
 
@@ -53,17 +56,19 @@ the path and method checks with synthetic data.
 
 - Catch a policy that exceeds a trusted boundary before creating resources.
 - Trace the checked policy to the specific Pod that serves the claim.
+- Verify the running reporter's process restrictions before exercising it.
 - Verify allowed and denied requests independently at the destination.
 
 ### Non-goals
 
-The example uses a cooperative HTTP client. It adds no API, controller,
+Phase 1 uses a cooperative HTTP client. It adds no API, controller,
 admission hook or policy translation. It does not intercept direct traffic,
-inspect TLS, infer team identity, or install kernel restrictions.
+inspect TLS, infer team identity, load custom syscall filters or require
+Landlock. It uses the container runtime's built-in process controls.
 
 ## Proposal
 
-### Architecture
+### Phase 1 architecture
 
 The publisher is an operator or a trusted CI job. It runs the prover
 locally and creates the resources only after a successful check. OKA
@@ -153,6 +158,28 @@ sequenceDiagram
    Compare the stored policy and rules byte for byte with the staged files.
    Wait for Pod readiness before sending requests.
 
+### Check the reporter process before the first request
+
+The Pod specifies a non-root UID and GID of 65534, disables service
+account token automounting and requests
+[RuntimeDefault seccomp](https://kubernetes.io/docs/tutorials/security/seccomp/).
+Both containers drop all Linux capabilities and disallow privilege
+escalation. The reporter also has a read-only root filesystem.
+
+The verifier checks PID 1 and an exec process in the running reporter.
+It requires the expected IDs, all five capability sets empty,
+`NoNewPrivs: 1`, `Seccomp: 2` and a read-only root mount. A mismatch
+stops the example before the client sends a request. Kubernetes and the
+container runtime apply the restrictions. The verifier only observes the
+result in the trusted test image. This check does not gate arbitrary
+workloads at launch.
+
+Filter mode confirms that a filter is active. Runtime defaults differ.
+The optional `--require-unshare-denial` check runs a control command and
+requires the pinned BusyBox applet to report permission denied for
+`unshare(0)`. The call requests no new namespace. Its result cannot
+establish the full syscall list or identify which control denied it.
+
 ### Evaluate each request
 
 The Pod runs the
@@ -218,7 +245,7 @@ is independent of the Pod proxy tested below.
 
 ### Policy checks
 
-The [reference example](https://github.com/DahuK/agents/tree/2117ff0a290871fb8984fd551b9d94681c572da7/examples/openshell)
+The [reference example](https://github.com/DahuK/agents/tree/d0401ddc0a62d655293d5ee31aab3d243ffff000/examples/openshell)
 defines `reports.yaml` for both reads and `weekly.yaml` for one read. Run
 `openshell-prover check CANDIDATE --boundary BOUNDARY --output json`
 with the following inputs.
@@ -253,7 +280,7 @@ reads. Both policies already denied writes. Of eight requests, five
 reached the origin. All three denials returned `policy_denied` and
 produced zero origin entries.
 
-### Kubernetes checks and remaining validation
+### Kubernetes checks and live allocation
 
 A local Kubernetes 1.36.2 API server accepted the Service, origin Pod,
 ConfigMap, SandboxSet and SandboxClaim with strict field validation. The
@@ -261,12 +288,205 @@ stored policy and rules matched the input files. The API server rejected
 an attempted update to the immutable data. The OKA SandboxSet defaulting
 and validation handlers also accepted the template.
 
-These checks ran separately from the HTTP comparison. Live allocation
-and scheduling remain to be verified with these manifests. On a test
-cluster, run the reference example in a fresh namespace. Require one
-claimed sandbox, a matching ready Pod and exactly one weekly read at the
-origin for the example's three requests. Repeat the weekly read to check
-recovery after the denials.
+A separate run on a managed Kubernetes 1.37.2 cluster used the example
+in a fresh namespace on Linux 5.10 x86-64. One claim yielded one sandbox.
+Its Pod UID, immutable files and proxy mount matched. The reporter's PID 1
+and exec process passed the process checks. The root mount was read-only.
+The optional `unshare(0)` probe reported permission denied. In a local
+Podman comparison the same image also showed filter mode but allowed the
+zero-flag call. The optional check correctly failed there.
+
+On the claimed Pod the weekly read returned 200, the monthly read and
+write both returned 403 with `policy_denied`, and the origin logged only
+the weekly read. Repeating the weekly read returned 200 and added exactly
+one origin entry. This run exercised the explicit HTTP proxy and the
+container's process baseline. It did not exercise the phase 2 launcher.
+
+### Additional experiments and their limits
+
+**Process restrictions.** A separate Linux amd64 experiment used a
+trusted launcher to install 21 extra syscall denials before the reporting
+task. The container kept `RuntimeDefault` and no capabilities. An empty
+`memfd_create` succeeded before installation and returned `EPERM` in
+both the restricted process and its child. The filter count rose from
+one to two. The task returned 200, 403, 403 and 200 with exactly two
+weekly reads at the origin. An offline BPF interpreter checked all 21
+deny entries and four permitted operations. Only the empty file probe
+measured the extra filter's effect on a live syscall.
+
+An independently launched Kubernetes exec process still had one filter.
+A task launcher can protect its descendants only. Use this technique
+only when the platform controls every entry point. The portable example
+keeps the Kubernetes baseline and does not ship this experimental launcher.
+
+**AgentIO callout.** A separate
+[loopback integration test](https://github.com/DahuK/agentio/tree/5ffecec200bb123bc589c5f3bf5d4524d52d1902/extensions/epe/pkg/testing/securityprofile/testdata/openshell)
+used Envoy, AgentIO's gRPC external processor, an OpenShell REST adapter
+and a TLS origin. Of 13 requests, six reached the origin. Four policy
+denials, one native block after a continue and two failure cases produced
+no origin hits. A nonmatching workload retained access during provider
+failure. The test injected synthetic workload attributes and used an
+in-memory profile store. Deployed gateway routing, OAuth delegation and
+trusted identity propagation require separate validation.
+
+## Phase 2 design — launch agents under the OpenShell runtime
+
+**Status** — Proposed follow-up. Phase 1 remains independently deployable.
+A workload that requires runtime enforcement must never fall back to an
+explicit proxy. No new OKA resource or default is proposed here.
+
+Consider two programs in the same sandbox. The reporter may fetch the
+weekly report and write a draft under `/work/out`. A helper that parses
+the report needs neither outbound access nor the ability to change the
+reporter's files. A shared endpoint policy cannot tell the two clients
+apart. The next phase would launch workloads under a trusted runtime,
+identify the calling executable for network decisions and restrict file
+access before execution. Give a helper its own sandbox when it requires
+a different filesystem grant. Treat scripts sharing an interpreter as
+the same principal unless the runtime can establish a stronger identity.
+
+### What changes at the enforcement boundary
+
+| Control | Phase 1 example | Phase 2 target |
+| --- | --- | --- |
+| Launch | OKA starts the reporter container. The operator runs curl through exec. | OKA prepares a restricted Pod. The supervisor confirms the boundary before the runtime launches any agent or later exec. |
+| Network | The standalone proxy checks HTTP requests that the client sends to it. | The runtime mediates sockets and DNS. The supervisor applies executable, destination and visible application rules. A platform fence closes direct egress. |
+| Process | Kubernetes sets UID, GID, capability, escalation and default seccomp controls. | The runtime also hardens the launcher and children, restricts syscall arguments and mediates selected operations with seccomp notifications. |
+| Files | The reporter root and proxy policy mount are read-only. | Landlock applies an allowlist of readable and writable paths to the workload before exec. |
+| Identity and secrets | The publisher picks one policy. This example has no user delegation or provider credentials. | A verified grant binds one tenant and task to one sandbox generation. The supervisor supplies approved upstream credentials only after authorization. |
+| Changes and audit | A new policy snapshot requires a new set. Inspect the proxy and origin logs. | Track policy generations, credential expiry and per-request decisions. Replace the sandbox for static process or filesystem changes. |
+
+### Component ownership
+
+```mermaid
+flowchart TB
+    subgraph control["Trusted control plane · proposed"]
+        ID["OAuth issuer"] -->|Verified subject and scope| P["Task publisher<br/>Boundary check + binding"]
+        P -->|Task policy and expiry| G["OpenShell Gateway<br/>Policy and provider assignments"]
+        G -->|Allocation request| D["Proposed OKA compute driver"]
+        D -->|Claim and watch| O["OKA controllers<br/>Sandbox and Pod lifecycle"]
+    end
+    O -->|Prepare restricted Pod| R
+    D -.->|Sandbox UID + Pod UID| G
+    G -->|Session and policy generation| S["Trusted OpenShell supervisor<br/>Network policy + credential injection"]
+    subgraph pod["Claimed workload · direct egress fenced"]
+        R["openshell-sandbox<br/>Kernel checks and launch"]
+        R -->|After confirmation| A["Agent and children<br/>Seccomp + Landlock"]
+        A -->|Mediated sockets| R
+    end
+    R <-->|Authenticated Sandbox Protocol| S
+    S -->|Permitted requests| E["Platform egress controls<br/>Optional AgentIO gateway"]
+    E -->|Permitted by both| API["Reports service"]
+    classDef trusted fill:#e4f3ff,stroke:#276090,color:#102d48
+    classDef restricted fill:#ffe8e7,stroke:#a23635,color:#661717
+    class G,S,P,D trusted
+    class A restricted
+    style pod fill:#f1f8f5,stroke:#567c70,color:#163d30
+    style control fill:#f4f8fc,stroke:#6784a3,color:#102d48
+```
+
+- **Task publisher.** The platform owner sets the maximum grant. A tenant
+  administrator narrows it to the team's resources. The publisher validates
+  the delegated OAuth grant with the issuer, checks audience and expiry,
+  resolves team membership from a trusted directory and selects a reviewed
+  task policy. It rejects missing bindings or grants outside any applicable
+  limit. The prover checks supported policy domains offline. It cannot
+  authenticate the caller or decide which team owns a report.
+- **OpenShell Gateway and a proposed OKA compute driver.** Use the
+  [extension driver interface](https://github.com/ai-openshell/openshell/blob/cc422a58be8d32c3909c9ac1679cb73506bd102e/docs/how-it-works/sandboxes/runtimes.mdx#extension-drivers)
+  to translate an allocation into an OKA claim. OKA alone manages the
+  Sandbox and Pod. The driver watches their UIDs and returns the trusted
+  runtime endpoint. Use a dedicated template and pool for this mode.
+  Disable direct workload exec, attach and unrestricted egress through
+  platform access controls. Only the trusted launcher may start tasks.
+- **[Supervisor](https://github.com/ai-openshell/openshell/blob/cc422a58be8d32c3909c9ac1679cb73506bd102e/crates/openshell-supervisor/README.md).**
+  Keep the supervisor and real provider credentials outside the workload.
+  The supervisor confirms the isolation boundary, applies policy to
+  mediated traffic and injects credentials only for an approved endpoint.
+  HTTPS operation checks require trusted TLS inspection. Enable protocol
+  rules such as MCP tool selection only where the interceptor can decode
+  the operation. Reject opaque traffic when the grant requires inspection.
+- **[Sandbox runtime](https://github.com/ai-openshell/openshell/blob/cc422a58be8d32c3909c9ac1679cb73506bd102e/crates/openshell-sandbox/README.md).**
+  Start `openshell-sandbox` in the workload boundary. It qualifies the
+  kernel, prepares the restricted child, observes process identity and
+  hands network operations to the supervisor over the authenticated
+  Sandbox Protocol. An outer network policy must independently restrict
+  the Pod to its designated control and mediation paths.
+- **AgentIO, when deployed.** Keep the platform's egress restrictions.
+  With a trusted upstream identity binding, an existing `HTTPCallout` can
+  consult an external decision service. Select a single owner for TLS
+  inspection and for each credential. Never infer the original tenant
+  from a shared supervisor's source IP. A denial at either layer wins.
+
+### Allocation, execution and revocation
+
+```mermaid
+sequenceDiagram
+    participant P as Task publisher
+    participant G as Gateway + proposed driver
+    participant O as OKA
+    participant S as Supervisor
+    participant R as Sandbox runtime
+    P->>P: Validate delegated grant and prove task boundary
+    P->>G: Create task with expiry and checked policy
+    G->>O: Claim restricted sandbox
+    O-->>G: Sandbox UID and Pod UID
+    G->>G: Bind tenant, task, UIDs and generation
+    G->>S: Assign policy and trusted runtime endpoint
+    S->>R: Attach and request boundary evidence
+    R-->>S: Process, Landlock and socket probe results
+    break Missing evidence or stale binding
+        S-->>G: Reject launch
+        G->>O: Release allocation
+    end
+    S->>R: Confirm boundary and start agent
+    R->>S: Request connection with process identity
+    S->>S: Check destination and visible operation
+    S-->>R: Return response or deny
+    P->>G: Revoke task or expire lease
+    G->>S: Stop new requests and withdraw credentials
+    G->>O: Terminate sandbox and invalidate binding
+```
+
+1. Validate the user or service grant. Bind issuer, subject, tenant,
+   approved task ID, expiry and policy digest to the assigned Sandbox
+   UID, Pod UID and runtime generation. Resolve this mapping in trusted
+   control-plane state. Ignore caller-supplied team headers and request
+   IDs for authorization. Keep bearer tokens out of labels and logs.
+2. Require the supervisor to confirm the runtime's
+   [native Linux evidence](https://github.com/ai-openshell/openshell/blob/cc422a58be8d32c3909c9ac1679cb73506bd102e/crates/openshell-sandbox-backend/src/boundary_protocol.rs#L100-L161).
+   The pinned backend requires Landlock ABI 3 or later and a real allow
+   and deny check. It also tests seccomp listener creation, notification
+   round trips, ID validation, file descriptor injection with `ADDFD_SEND`,
+   process observation, DNS, TCP and loopback confinement. Test the exact
+   outer runtime profile. `Seccomp: 2` alone cannot establish those results.
+   Leave an unqualified allocation unavailable to the agent and release it.
+3. After confirmation, start the agent. Log the binding ID, policy
+   generation, verified executable, decision and reason without secrets
+   or query strings. Require an acknowledged policy revision before
+   exposing new permissions. A replacement Pod requires a new binding.
+4. On expiry or revocation, deny new operations, withdraw credentials,
+   terminate existing streams and stop the sandbox. Reconcile interrupted
+   cleanup by UID. Invalidate the old assignment even if a new Pod uses
+   the same name. Enforce a local lease deadline during disconnection.
+
+### Acceptance criteria for the follow-up
+
+- On an unqualified kernel, a missing Landlock or notification result
+  prevents launch. Test with the actual container runtime and its outer
+  seccomp profile. A Pod reaching Ready cannot substitute for confirmation.
+- The approved reporter can read weekly data and write in its output
+  directory. An unapproved executable, a direct connection, an off-policy
+  path, a forbidden syscall and a write outside that directory all fail.
+  Repeat from a child process and through the supported exec path.
+- Run the same request as two tenants and under two tasks. Check that
+  forged headers, expired delegation, a replaced Pod and a stale policy
+  generation cannot reuse the first grant. Neither denied requests nor
+  their credentials reach the origin.
+- Revoke a task with a live connection, then interrupt the supervisor.
+  Verify that the old session cannot continue, logs identify the deciding
+  generation, and unrelated tasks retain their grants. Roll back by
+  stopping new runtime allocations and draining the dedicated pool.
 
 ## Upgrade and cleanup
 
@@ -277,5 +497,6 @@ claim alone leaves its allocated sandbox running.
 
 ## Implementation history
 
-- 2026-12-21 — Documented the allocation flow and compared team and
-  weekly permissions with a local OpenShell proxy.
+- 2026-12-21 — Compared team and weekly policies locally, verified a
+  claimed sandbox's process controls and HTTP results on Kubernetes,
+  and documented the proposed runtime integration.

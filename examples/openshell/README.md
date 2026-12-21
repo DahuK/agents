@@ -9,6 +9,7 @@ from the sandbox that OpenKruise Agents delivers.
 | --- | --- | --- |
 | Before allocation | OpenShell Prover | The task fits the operator's boundary |
 | Allocation | SandboxSet and SandboxClaim | The claimed Pod mounts the checked files |
+| Before the first request | Linux container runtime | The reporter has the expected process restrictions |
 | During the task | OpenShell network proxy | Only the weekly GET reaches the origin |
 
 The standalone proxy sees requests sent to it. It has no trusted executable
@@ -16,6 +17,34 @@ identity, so the two fixtures use `/**` for all clients. A client can connect
 directly. Keep your existing isolation and egress controls for untrusted
 code. This HTTP example does not require an OpenShell gateway or changes to
 the OpenKruise Agents controllers.
+
+## Process restrictions
+
+The [template](sandbox.yaml.tmpl) sets the Pod UID and GID to 65534 and
+requests `RuntimeDefault` seccomp. Both containers drop all capabilities
+and disallow privilege escalation. The reporter has a read-only root
+filesystem. Neither container needs a service account token.
+
+Before submitting the report requests, [verify.sh](verify.sh) checks the
+reporter's PID 1 and a process started through `kubectl exec`. It requires
+the configured UID and GID, five empty capability sets, `NoNewPrivs: 1`,
+`Seccomp: 2` and a read-only root mount. A failed check stops the test.
+The container runtime applies these settings when creating processes.
+The script observes them after the Pod starts. It cannot gate arbitrary
+workloads or attest to an untrusted container.
+
+[RuntimeDefault](https://kubernetes.io/docs/tutorials/security/seccomp/)
+varies by runtime. Filter mode alone tells you nothing about the exact
+syscall list. To require an observed denial, add
+`--require-unshare-denial` to the verify command below. The pinned
+BusyBox applet calls `unshare(0)` without requesting a new namespace.
+The test requires a successful control command and the applet's exact
+permission error. A missing applet or a successful call fails this
+optional check. The result applies only to this operation and environment.
+
+These controls work independently of the network proxy. They do not
+provide OpenShell's native process launcher, socket mediation or
+path-specific Landlock rules.
 
 ## Check the policies offline
 
@@ -83,6 +112,9 @@ sends three requests through the proxy and checks the error bodies and the
 [origin](origin.yaml) log. Run it once per fresh namespace.
 
 ```text
+/proc/1/status: uid/gid 65534, empty capabilities, no_new_privs, seccomp filter
+/proc/self/status: uid/gid 65534, empty capabilities, no_new_privs, seccomp filter
+Reporter root filesystem is read-only
 GET /reports/weekly -> 200
 GET /reports/monthly -> 403
 POST /reports/weekly -> 403

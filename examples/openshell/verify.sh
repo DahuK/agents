@@ -3,7 +3,13 @@
 
 # Run once in the fresh namespace created for this example.
 set -euo pipefail
-dir=${1:?Usage: bash verify.sh RENDERED_DIRECTORY}
+if [[ $# -lt 1 || $# -gt 2 || ($# -eq 2 && ${2:-} != --require-unshare-denial) ]]; then
+  echo "Usage: bash verify.sh RENDERED_DIRECTORY [--require-unshare-denial]" >&2
+  exit 2
+fi
+dir=$1
+require_unshare=0
+if [[ $# -eq 2 ]]; then require_unshare=1; fi
 k() { kubectl -n openshell-reports "$@"; }
 snapshot=$(jq -er '.metadata.name' "$dir/policy.json")
 claim=sandboxclaim.agents.kruise.io/weekly
@@ -27,6 +33,41 @@ pod=$(k get pods -l app.kubernetes.io/name=weekly-reporter -o json |
       any(.volumeMounts[]; .name == "policy" and .mountPath == "/policy" and .readOnly))) |
     .metadata.name') || { echo "No matching Pod with the checked mount" >&2; exit 1; }
 k wait --for=condition=Ready "pod/$pod" --timeout=2m
+
+# Check the running container, including the exec path used for curl.
+# The trusted verifier submits no task requests if the baseline is missing.
+k exec -i "$pod" -c reporter -- sh -es -- "$require_unshare" <<'SH'
+for status in /proc/1/status /proc/self/status; do
+  awk '
+    /^Uid:|^Gid:/ {
+      if (NF == 5 && $2 == 65534 && $3 == 65534 && $4 == 65534 && $5 == 65534) ids++
+    }
+    /^Cap(Inh|Prm|Eff|Bnd|Amb):/ && $2 ~ /^0+$/ { empty++ }
+    /^NoNewPrivs:/ && $2 == 1 { nnp = 1 }
+    /^Seccomp:/ && $2 == 2 { filter = 1 }
+    END { exit !(ids == 2 && empty == 5 && nnp && filter) }
+  ' "$status" || { echo "Process baseline missing in $status" >&2; exit 1; }
+  echo "$status: uid/gid 65534, empty capabilities, no_new_privs, seccomp filter"
+done
+
+awk '$5 == "/" && $6 ~ /(^|,)ro(,|$)/ { ro = 1 } END { exit !ro }' /proc/self/mountinfo ||
+  { echo "Reporter root filesystem is not read-only" >&2; exit 1; }
+echo "Reporter root filesystem is read-only"
+
+# The pinned BusyBox applet calls unshare(0) with no namespace flags.
+# RuntimeDefault varies. Require this particular denial only on request.
+if [ "$1" = 1 ]; then
+  /bin/true
+  if msg=$(LC_ALL=C /bin/busybox unshare /bin/true 2>&1); then
+    echo "Expected unshare(0) to be denied" >&2
+    exit 1
+  fi
+  case "$msg" in
+    "unshare: unshare(0x0): Operation not permitted") echo "$msg" ;;
+    *) echo "Unexpected unshare probe result: $msg" >&2; exit 1 ;;
+  esac
+fi
+SH
 
 request() {
   local method=$1 report=$2 expected=$3 response body code
